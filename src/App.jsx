@@ -326,11 +326,109 @@ function calcRecipe(recipe, ingredients, business) {
   const totalCost      = subtotalDirect + varCost;
   const profitPct      = (recipe.profit_pct || 40) / 100;
   const suggestedPrice = profitPct < 1 ? totalCost / (1 - profitPct) : totalCost * 2;
-  const roundedPrice   = Math.ceil(suggestedPrice / PRICE_ROUND_TO) * PRICE_ROUND_TO;
+  const calculatedPrice = Math.ceil(suggestedPrice / PRICE_ROUND_TO) * PRICE_ROUND_TO;
+  // Precio de venta fijo (el del menú) y precio de la promo de 5 porciones:
+  // si la receta los tiene cargados, se usan en vez del precio calculado.
+  const fixedPrice     = +recipe.sale_price > 0 ? +recipe.sale_price : 0;
+  const pack5Price     = +recipe.pack5_price > 0 ? +recipe.pack5_price : 0;
+  const roundedPrice   = fixedPrice || calculatedPrice;
   const realProfit     = roundedPrice - totalCost;
   const realProfitPct  = roundedPrice > 0 ? (realProfit / roundedPrice) * 100 : 0;
   return { lines, mpTotal, mpPerPortion, cfPerUnit, varCost, varPct,
-           totalCost, suggestedPrice, roundedPrice, realProfit, realProfitPct };
+           totalCost, suggestedPrice, roundedPrice, realProfit, realProfitPct,
+           calculatedPrice, fixedPrice, pack5Price };
+}
+
+// ─── PRECIO SEGÚN CANTIDAD (promo de 5 porciones) ─────────────────────────
+// Si la receta tiene precio por 5 porciones, cada 5 se cobran a ese precio y
+// las que sobran a precio individual (ej: 6 = 1 promo de 5 + 1 suelta).
+const PACK_SIZE = 5;
+function priceForQty(c, qty) {
+  qty = +qty || 0;
+  if (c.pack5Price > 0 && qty >= PACK_SIZE) {
+    const packs = Math.floor(qty / PACK_SIZE);
+    const rest = qty % PACK_SIZE;
+    return { total: packs * c.pack5Price + rest * c.roundedPrice, packs, rest };
+  }
+  return { total: qty * c.roundedPrice, packs: 0, rest: qty };
+}
+// Texto que explica el precio de una línea del pedido, por ejemplo
+// "($13.500 c/u)" o "(5 en promo $62.800 + 1 a $13.500)".
+function priceDetailText(c, qty) {
+  const p = priceForQty(c, qty);
+  const money = n => "$" + n.toLocaleString("es-AR");
+  if (!p.packs) return qty > 1 ? `(${money(c.roundedPrice)} c/u)` : "";
+  const promo = p.packs === 1 ? `5 en promo ${money(c.pack5Price)}` : `${p.packs} promos de 5 a ${money(c.pack5Price)}`;
+  const resto = p.rest === 0 ? "" : p.rest === 1 ? ` + 1 a ${money(c.roundedPrice)}` : ` + ${p.rest} a ${money(c.roundedPrice)} c/u`;
+  return `(${promo}${resto})`;
+}
+
+// ─── MENSAJE DE WHATSAPP DEL PEDIDO ───────────────────────────────────────
+// Cada plato en negrita en su línea, la cuenta debajo, una línea separadora,
+// el total destacado, cuánto ahorra con las promos y un cierre que se puede
+// cambiar desde el Pedido (se recuerda en este celular / compu).
+const MSG_CLOSING_KEY = "recetapp_msg_cierre";
+const MSG_CLOSING_DEFAULT = "¡Gracias por elegirnos! Cualquier duda, avisame 🎄";
+const MSG_SEPARATOR = "━━━━━━━━━━━━━━";
+function loadMsgClosing() {
+  try { const v = localStorage.getItem(MSG_CLOSING_KEY); return v === null ? MSG_CLOSING_DEFAULT : v; }
+  catch { return MSG_CLOSING_DEFAULT; }
+}
+const msgMoney = n => "$" + Math.round(n).toLocaleString("es-AR");
+function messageLine(name, c, qty) {
+  const p = priceForQty(c, qty);
+  let detail;
+  if (p.packs && p.rest === 0) detail = p.packs === 1 ? "Promo 5 porciones" : `${p.packs} promos de 5 porciones`;
+  else if (p.packs) detail = priceDetailText(c, qty).slice(1, -1);
+  else detail = `${qty} × ${msgMoney(c.roundedPrice)}`;
+  return `🍽️ *${name}*\n      ${detail} = *${msgMoney(p.total)}*`;
+}
+function promoSavings(rows) {
+  return rows.reduce((s, { c, qty }) => {
+    const p = priceForQty(c, qty);
+    const ahorro = p.packs * (PACK_SIZE * c.roundedPrice - c.pack5Price);
+    return s + (ahorro > 0 ? ahorro : 0);
+  }, 0);
+}
+// Arma el mensaje completo. totals: { total, pct, discountAmount,
+// totalConDescuento, personas: [{name, pay}] o null, quote: true/false }.
+function buildOrderMessage(nombre, rows, totals, closing) {
+  const n = (nombre || "").trim();
+  let txt = `¡Hola${n ? " " + n : ""}! 😊 Te paso el detalle ${totals.quote ? "del presupuesto" : "de tu pedido"}:\n\n`;
+  txt += rows.map(({ r, c, qty }) => messageLine(r.name, c, qty)).join("\n\n");
+  txt += `\n\n${MSG_SEPARATOR}`;
+  if (!totals.quote) {
+    if (totals.pct > 0 || totals.personas) {
+      txt += `\nSubtotal: ${msgMoney(totals.total)}`;
+      if (totals.pct > 0) txt += `\nDescuento (${totals.pct}%): -${msgMoney(totals.discountAmount)}`;
+    }
+    if (totals.personas) {
+      txt += `\n\n*División por persona:*`;
+      totals.personas.forEach(p => { txt += `\n• ${p.name}: ${msgMoney(p.pay)}`; });
+      txt += `\n`;
+    }
+    txt += `\n💰 *TOTAL: ${msgMoney(totals.totalConDescuento)}*`;
+  }
+  const ahorro = promoSavings(rows);
+  if (ahorro > 0) txt += `\n🎁 Con las promos ahorrás ${msgMoney(ahorro)}`;
+  if ((closing || "").trim()) txt += `\n\n${closing.trim()}`;
+  return txt;
+}
+
+// Guarda una receta y, si la base de datos todavía no tiene lugar para el
+// precio fijo y el de la promo, avisa una vez y guarda el resto igual.
+let _priceColsWarned = false;
+async function withPriceColsFallback(run, payload) {
+  let res = await run(payload);
+  if (res.error && /sale_price|pack5_price/.test(res.error.message || "")) {
+    if (!_priceColsWarned) {
+      _priceColsWarned = true;
+      alert("La receta se guardó, pero sin el precio fijo ni el de 5 porciones: falta preparar la base de datos para esos precios (es un paso de una sola vez en Supabase).");
+    }
+    const { sale_price, pack5_price, ...rest } = payload;
+    res = await run(rest);
+  }
+  return res;
 }
 
 // ─── INFORME DE COSTEO POR PRODUCCIÓN ────────────────────────────────────────
@@ -3623,7 +3721,7 @@ function BusinessTab({ business, setBusiness, profile }) {
 // romper el guardado — así la app nunca se cae por esto, aunque el
 // procedimiento no se guarde hasta que se ejecute la migración.
 async function insertRecipeSafe(payload) {
-  let { data, error } = await supabase.from("recipes").insert(payload).select().single();
+  let { data, error } = await withPriceColsFallback(p => supabase.from("recipes").insert(p).select().single(), payload);
   if (error) {
     const { procedure, ...rest } = payload;
     ({ data, error } = await supabase.from("recipes").insert(rest).select().single());
@@ -3631,7 +3729,7 @@ async function insertRecipeSafe(payload) {
   return { data, error };
 }
 async function updateRecipeSafe(id, payload) {
-  let { data, error } = await supabase.from("recipes").update(payload).eq("id", id).select().single();
+  let { data, error } = await withPriceColsFallback(p => supabase.from("recipes").update(p).eq("id", id).select().single(), payload);
   if (error) {
     const { procedure, ...rest } = payload;
     ({ data, error } = await supabase.from("recipes").update(rest).eq("id", id).select().single());
@@ -3709,6 +3807,8 @@ function RecipesTab({ recipes, setRecipes, ingredients, setIngredients, business
       category: r.category,
       portions: r.portions + "",
       profit_pct: r.profit_pct + "",
+      sale_price: r.sale_price ?? "",
+      pack5_price: r.pack5_price ?? "",
       procedure: r.procedure || "",
       recipe_ingredients: (r.recipe_ingredients || []).map(ri => ({ ingredient_id: String(ri.ingredient_id), qty: ri.qty + "" })),
     });
@@ -3721,7 +3821,9 @@ function RecipesTab({ recipes, setRecipes, ingredients, setIngredients, business
     const lines = (r.recipe_ingredients || [])
       .filter(l => l.ingredient_id !== "" && l.ingredient_id !== undefined && l.qty !== "" && +l.qty > 0)
       .map(l => ({ ingredient_id: +l.ingredient_id, qty: +l.qty }));
-    const payload = { name: r.name, category: r.category, portions: r.portions, profit_pct: r.profit_pct, procedure: r.procedure || "" };
+    const payload = { name: r.name, category: r.category, portions: r.portions, profit_pct: r.profit_pct, procedure: r.procedure || "" ,
+      sale_price: +form.sale_price > 0 ? +form.sale_price : null,
+      pack5_price: +form.pack5_price > 0 ? +form.pack5_price : null };
 
     let recipeId = r.id;
     if (!r.id) {
@@ -4177,6 +4279,13 @@ function RecipesTab({ recipes, setRecipes, ingredients, setIngredients, business
                   <TextInput value={form.profit_pct || ""} onChange={e => setForm(p=>({...p, profit_pct: e.target.value}))} type="number" min="0" max="99" step="1" suffix="%" />
                 </Field>
               </div>
+              <Field label="Precio de venta fijo (opcional)">
+                <TextInput value={form.sale_price ?? ""} onChange={e => setForm(p=>({...p, sale_price: e.target.value}))} type="number" min="0" step="100" placeholder="Usa el calculado" />
+              </Field>
+              <Field label="Precio por 5 porciones (opcional)">
+                <TextInput value={form.pack5_price ?? ""} onChange={e => setForm(p=>({...p, pack5_price: e.target.value}))} type="number" min="0" step="100" placeholder="Sin promo" />
+              </Field>
+              <p className="col-span-2 text-xs text-gray-400 -mt-1">Con precio fijo, la app usa ese en vez del calculado. Con precio por 5, en el pedido cobra la promo cada 5 porciones y las que sobran a precio individual.</p>
             </div>
             <div>
               <div className="flex items-center justify-between mb-2">
@@ -4257,7 +4366,7 @@ function RecipesTab({ recipes, setRecipes, ingredients, setIngredients, business
                 <p className="text-xs text-misky-600 font-semibold uppercase tracking-wide mb-3">Vista previa en tiempo real</p>
                 <div className="grid grid-cols-3 gap-4 text-sm">
                   <div><p className="text-gray-500">Costo total/p</p><p className="font-bold text-gray-800">${liveCalc.totalCost.toFixed(2)}</p></div>
-                  <div><p className="text-gray-500">Precio sugerido</p><p className="font-bold text-misky-700 text-lg">${liveCalc.roundedPrice.toLocaleString("es-AR")}</p></div>
+                  <div><p className="text-gray-500">{liveCalc.fixedPrice ? "Precio de venta" : "Precio sugerido"}</p><p className="font-bold text-misky-700 text-lg">${liveCalc.roundedPrice.toLocaleString("es-AR")}</p></div>
                   <div><p className="text-gray-500">Ganancia real</p><p className="font-bold text-sky-600">{liveCalc.realProfitPct.toFixed(1)}%</p></div>
                 </div>
               </div>
@@ -4399,6 +4508,8 @@ function ComandaTab({ recipes, ingredients, business, profile, cartSel, cartBatc
     } catch { return {}; }
   }); // { recipeId: qty }
   const [countryCode, setCountryCode] = useState("54");
+  const [msgClosing, setMsgClosing] = useState(loadMsgClosing);
+  useEffect(() => { try { localStorage.setItem(MSG_CLOSING_KEY, msgClosing); } catch {} }, [msgClosing]);
   const [phone, setPhone] = useState(() => {
     try { return localStorage.getItem(COMANDA_PHONE_KEY) || ""; } catch { return ""; }
   });
@@ -4485,7 +4596,7 @@ function ComandaTab({ recipes, ingredients, business, profile, cartSel, cartBatc
   const selected = recipes.filter(r => (items[r.id] || 0) > 0);
   const total = selected.reduce((s, r) => {
     const c = calcRecipe(r, ingredients, business);
-    return s + c.roundedPrice * (items[r.id] || 1);
+    return s + priceForQty(c, items[r.id] || 1).total;
   }, 0);
 
   const pct = Math.min(100, Math.max(0, +discountPct || 0));
@@ -4521,7 +4632,10 @@ function ComandaTab({ recipes, ingredients, business, profile, cartSel, cartBatc
     const sub = selected.reduce((s, r) => {
       const c = calcRecipe(r, ingredients, business);
       const qty = assign[`${r.id}:${idx}`] || 0;
-      return s + c.roundedPrice * qty;
+      // Lo de cada persona sale proporcional al total de la línea (que ya
+      // tiene aplicada la promo de 5 porciones, si corresponde).
+      const lineQty = items[r.id] || 0;
+      return s + (lineQty > 0 ? Math.round(priceForQty(c, lineQty).total * qty / lineQty) : 0);
     }, 0);
     const disc = sub * (pct / 100);
     return { name, sub, disc, pay: sub - disc };
@@ -4534,37 +4648,13 @@ function ComandaTab({ recipes, ingredients, business, profile, cartSel, cartBatc
   // devuelve el texto plano (para copiar); whatsappText() lo codifica para
   // el link de wa.me.
   const buildMessage = () => {
-    let txt = clientLabel.trim()
-      ? `Hola ${clientLabel.trim()}! Te paso el detalle:\n\n`
-      : "Hola! Te paso el detalle:\n\n";
-    selected.forEach(r => {
-      const c = calcRecipe(r, ingredients, business);
-      const qty = items[r.id];
-      const unit = `$${c.roundedPrice.toLocaleString("es-AR")}`;
-      const lineTotal = `$${(c.roundedPrice * qty).toLocaleString("es-AR")}`;
-      txt += qty > 1
-        ? `• ${r.name} x${qty} (${unit} c/u): ${lineTotal}\n`
-        : `• ${r.name}: ${lineTotal}\n`;
-    });
-    if (quoteMode) return txt.trimEnd();
-    if (puedeCobrar && splitMode && personaSubtotals.some(p => p.sub > 0)) {
-      txt += `\nSubtotal: $${total.toLocaleString("es-AR")}`;
-      if (pct > 0) txt += `\nDescuento (${pct}%): -$${discountAmount.toLocaleString("es-AR")}`;
-      txt += `\n\n*División por persona:*`;
-      personaSubtotals.filter(p => p.sub > 0).forEach(p => {
-        txt += `\n• ${p.name}: $${p.pay.toLocaleString("es-AR")}`;
-      });
-      txt += `\n\n*Total: $${totalConDescuento.toLocaleString("es-AR")}*`;
-    } else {
-      if (puedeCobrar && pct > 0) {
-        txt += `\nSubtotal: $${total.toLocaleString("es-AR")}`;
-        txt += `\nDescuento (${pct}%): -$${discountAmount.toLocaleString("es-AR")}`;
-        txt += `\n\n*Total: $${totalConDescuento.toLocaleString("es-AR")}*`;
-      } else {
-        txt += `\n*Total: $${total.toLocaleString("es-AR")}*`;
-      }
-    }
-    return txt;
+    const rows = selected.map(r => ({ r, c: calcRecipe(r, ingredients, business), qty: items[r.id] }));
+    const personas = puedeCobrar && splitMode && personaSubtotals.some(p => p.sub > 0)
+      ? personaSubtotals.filter(p => p.sub > 0) : null;
+    return buildOrderMessage(clientLabel, rows, {
+      total, pct: puedeCobrar ? pct : 0, discountAmount: puedeCobrar ? discountAmount : 0,
+      totalConDescuento: puedeCobrar ? totalConDescuento : total, personas, quote: quoteMode,
+    }, msgClosing);
   };
   const whatsappText = () => encodeURIComponent(buildMessage());
   const cleanPhone = phone.replace(/\D/g, "");
@@ -4681,9 +4771,9 @@ function ComandaTab({ recipes, ingredients, business, profile, cartSel, cartBatc
                 <div className="flex items-center justify-between gap-2 mt-1">
                   <div className="flex items-center gap-2">
                     <QtyStepper value={qty} onChange={v => setQty(r.id, v)} />
-                    <span className="text-xs text-gray-400">${c.roundedPrice.toLocaleString("es-AR")} c/u</span>
+                    <span className="text-xs text-gray-400">{priceForQty(c, qty).packs ? priceDetailText(c, qty).slice(1, -1) : `$${c.roundedPrice.toLocaleString("es-AR")} c/u`}</span>
                   </div>
-                  <span className="font-medium text-sm">${(c.roundedPrice * qty).toLocaleString("es-AR")}</span>
+                  <span className="font-medium text-sm">${priceForQty(c, qty).total.toLocaleString("es-AR")}</span>
                 </div>
               </div>
             );
@@ -4805,10 +4895,13 @@ function ComandaTab({ recipes, ingredients, business, profile, cartSel, cartBatc
                     placeholder="N° de WhatsApp (opcional)" type="tel"
                     className="flex-1 border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-misky-400" />
                 </div>
+                <input value={msgClosing} onChange={e => setMsgClosing(e.target.value)}
+                  placeholder="Saludo final del mensaje (opcional)" title="Va al final del mensaje; se recuerda para la próxima"
+                  className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-misky-400" />
                 <label className="flex items-center gap-1.5 text-xs text-gray-500">
                   <input type="checkbox" checked={quoteMode} onChange={e => setQuoteMode(e.target.checked)}
                     className="w-3.5 h-3.5 accent-misky-500" />
-                  Es un presupuesto (el mensaje no lleva el total, solo el precio de cada plato)
+                  Es un presupuesto (el mensaje no lleva el total)
                 </label>
               </div>
             )}
@@ -5234,6 +5327,7 @@ function Dashboard({ recipes, ingredients, setRecipes, business, profile,
                   </div>
                   <div className="text-right flex-shrink-0">
                     <p className="font-extrabold text-misky-700 text-base leading-tight">${c.roundedPrice.toLocaleString("es-AR")}</p>
+                    {c.pack5Price > 0 && <p className="text-[11px] font-semibold text-gray-500">5 x ${c.pack5Price.toLocaleString("es-AR")}</p>}
                     <span className={`inline-block mt-1 text-[11px] font-semibold px-2 py-0.5 rounded-full ring-1 ${profitTone(c.realProfitPct)}`}>
                       {c.realProfitPct.toFixed(1)}%
                     </span>
@@ -5310,7 +5404,11 @@ function Dashboard({ recipes, ingredients, setRecipes, business, profile,
                     </td>
                     <td className="px-4 py-3 text-gray-500">{r.portions}</td>
                     <td className="px-4 py-3 text-rose-600 font-medium">${c.totalCost.toFixed(2)}</td>
-                    <td className="px-4 py-3 font-extrabold text-misky-700 text-base">${c.roundedPrice.toLocaleString("es-AR")}</td>
+                    <td className="px-4 py-3 font-extrabold text-misky-700 text-base">
+                      ${c.roundedPrice.toLocaleString("es-AR")}
+                      {c.fixedPrice > 0 && <span className="ml-1.5 text-[10px] font-semibold text-gray-400 align-middle">FIJO</span>}
+                      {c.pack5Price > 0 && <span className="block text-[11px] font-semibold text-gray-500">5 x ${c.pack5Price.toLocaleString("es-AR")}</span>}
+                    </td>
                     <td className="px-4 py-3">
                       <span className={`text-xs font-semibold px-2.5 py-1 rounded-full ring-1 ${profitTone(c.realProfitPct)}`}>
                         {c.realProfitPct.toFixed(1)}%
